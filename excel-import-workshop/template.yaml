@@ -1,0 +1,355 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Excel Import Workshop
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Environment name
+
+Globals:
+  Function:
+    Runtime: java11
+    MemorySize: 512
+    Timeout: 30
+    Environment:
+      Variables:
+        STUDENTS_TABLE: !Ref StudentsTable
+        COURSES_TABLE: !Ref CoursesTable
+        IMPORT_JOBS_TABLE: !Ref ImportJobsTable
+        IMPORT_BUCKET: !Ref ImportBucket
+        USER_POOL_ID: !Ref UserPool
+        USER_POOL_CLIENT_ID: !Ref UserPoolClient
+
+Resources:
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: ExcelWorkshopUsers
+      # Allow users to sign up themselves
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+      # Username settings
+      UsernameAttributes:
+        - email
+      UsernameConfiguration:
+        CaseSensitive: false
+      # Auto-verify email
+      AutoVerifiedAttributes:
+        - email
+      # Email configuration
+      EmailConfiguration:
+        EmailSendingAccount: COGNITO_DEFAULT
+      # Password policy
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      # User attributes
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: false
+
+  # User Pool Client (App Client)
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: ExcelWorkshopWebClient
+      UserPoolId: !Ref UserPool
+      # Token validity
+      IdTokenValidity: 1
+      AccessTokenValidity: 1
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        IdToken: hours
+        AccessToken: hours
+        RefreshToken: days
+      # Attributes to read/write
+      ReadAttributes:
+        - email
+        - email_verified
+      WriteAttributes:
+        - email
+      # Support both SRP and password auth
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+
+  Api:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: "api"
+      StageName: !Ref Environment
+      Cors:
+        AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
+        AllowHeaders: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+        AllowOrigin: "'*'"
+        AllowCredentials: false
+      Auth:
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt UserPool.Arn
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          ThrottlingRateLimit: 100
+          ThrottlingBurstLimit: 200            
+
+  # DynamoDB Tables
+  StudentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: workshop-students
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: studentId
+          AttributeType: S
+        - AttributeName: email
+          AttributeType: S
+        - AttributeName: studentCode
+          AttributeType: S
+      KeySchema:
+        - AttributeName: studentId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: email-index
+          KeySchema:
+            - AttributeName: email
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+        - IndexName: studentCode-index
+          KeySchema:
+            - AttributeName: studentCode
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  CoursesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: workshop-courses
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: courseId
+          AttributeType: S
+        - AttributeName: courseCode
+          AttributeType: S
+      KeySchema:
+        - AttributeName: courseId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: courseCode-index
+          KeySchema:
+            - AttributeName: courseCode
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  ImportJobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: workshop-import-jobs
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: jobId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: jobId
+          KeyType: HASH
+
+  # S3 Bucket
+  ImportBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "workshop-excel-imports-${AWS::AccountId}"
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteAfter7Days
+            Status: Enabled
+            ExpirationInDays: 7
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: ["*"]
+            AllowedMethods: [GET, PUT, POST]
+            AllowedHeaders: ["*"]
+
+  # Lambda Functions
+  # Authentication Functions
+  RegisterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: Register
+      Handler: com.workshop.excel.handler.RegisterHandler::handleRequest
+      CodeUri: .
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /register
+            Method: POST
+
+  ConfirmFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: Confirm
+      Handler: com.workshop.excel.handler.ConfirmHandler::handleRequest
+      CodeUri: .
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /confirm
+            Method: POST
+
+  LoginFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: Login
+      Handler: com.workshop.excel.handler.LoginHandler::handleRequest
+      CodeUri: .
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /login
+            Method: POST
+
+  LogoutFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: Logout
+      Handler: com.workshop.excel.handler.LogoutHandler::handleRequest
+      CodeUri: .
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /logout
+            Method: POST
+
+  GenerateUploadUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: GenerateUploadUrl
+      Handler: com.workshop.excel.handler.GenerateImportUploadUrlHandler::handleRequest
+      CodeUri: .
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref ImportBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ImportJobsTable
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /upload-url
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  ListImportJobsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: ListImportJobs
+      Handler: com.workshop.excel.handler.ListImportJobsHandler::handleRequest
+      CodeUri: .
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref ImportJobsTable
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /import/jobs
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  ImportS3TriggerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: ImportS3Trigger
+      Handler: com.workshop.excel.handler.ImportS3TriggerHandler::handleRequest
+      CodeUri: .
+      Timeout: 900
+      MemorySize: 2048
+      Environment:
+        Variables:
+          STUDENTS_TABLE: !Ref StudentsTable
+          COURSES_TABLE: !Ref CoursesTable
+          IMPORT_JOBS_TABLE: !Ref ImportJobsTable
+          IMPORT_BUCKET: !Sub "workshop-excel-imports-${AWS::AccountId}"
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Sub "workshop-excel-imports-${AWS::AccountId}"
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StudentsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CoursesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ImportJobsTable
+      Events:
+        S3Event:
+          Type: S3
+          Properties:
+            Bucket: !Ref ImportBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: imports/
+
+  GetJobStatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: GetJobStatus
+      Handler: com.workshop.excel.handler.GetImportJobStatusHandler::handleRequest
+      CodeUri: .
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref ImportJobsTable
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /jobs/{jobId}
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway URL
+    Value: !Sub "https://${Api}.execute-api.${AWS::Region}.amazonaws.com/${Environment}"
+
+  BucketName:
+    Description: S3 Bucket Name
+    Value: !Ref ImportBucket
+
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref UserPool
+
+  UserPoolClientId:
+    Description: Cognito User Pool Client ID
+    Value: !Ref UserPoolClient
